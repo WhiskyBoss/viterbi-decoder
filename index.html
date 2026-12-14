@@ -1,0 +1,443 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Viterbi 卷積碼解碼 Viterbi Decoder</title>
+<style>
+:root{--bg:#0e1512;--card:#17231d;--card2:#1f2f27;--ink:#e9f2ec;--mut:#9db8a8;--acc:#ffb454;--acc2:#4ade80;--bad:#ff7a7a;--line:#2c4438}
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,"PingFang TC","Microsoft JhengHei",sans-serif;background:radial-gradient(1000px 500px at 85% -10%,#1d3a2a,var(--bg));color:var(--ink);line-height:1.55}
+.wrap{max-width:1080px;margin:0 auto;padding:20px 14px 40px}
+h1{font-size:clamp(1.5rem,4.5vw,2.3rem);margin:.2em 0}.sub{color:var(--mut);margin:.2em 0 1em}
+.grid{display:grid;grid-template-columns:320px 1fr;gap:14px}@media(max-width:820px){.grid{grid-template-columns:1fr}}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px;margin-bottom:14px}
+label{display:block;font-size:.88rem;color:var(--mut);margin:12px 0 4px}
+select,input[type=number],input[type=text]{width:100%;padding:9px;border-radius:9px;border:1px solid var(--line);background:var(--card2);color:var(--ink);font-size:1rem}
+input[type=range]{width:100%;accent-color:var(--acc2)}
+.val{color:var(--acc);font-weight:700}
+button{background:var(--acc2);color:#06280f;border:0;border-radius:10px;padding:11px 16px;font-weight:800;font-size:1rem;cursor:pointer;width:100%;margin-top:14px}
+button.ghost{background:transparent;color:var(--acc);border:1px solid var(--acc)}
+canvas{width:100%;height:auto;background:#0a120d;border:1px solid var(--line);border-radius:10px;display:block}
+table{width:100%;border-collapse:collapse;font-size:.93rem}th,td{padding:7px 6px;border-bottom:1px solid var(--line);text-align:right}th:first-child,td:first-child{text-align:left}th{color:var(--mut)}
+.note{color:var(--mut);font-size:.9rem}code{background:#0a120d;padding:1px 6px;border-radius:5px;color:var(--acc2)}
+.bits{font-family:ui-monospace,Menlo,monospace;word-break:break-all;font-size:.88rem;background:#0a120d;border:1px solid var(--line);border-radius:9px;padding:9px}
+.bits .err{color:var(--bad);font-weight:800}.bits .tail{color:var(--mut)}
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px}.kpi{background:var(--card2);border-radius:10px;padding:10px}.kpi .t{color:var(--mut);font-size:.82rem}.big{font-size:1.35rem;font-weight:800;color:var(--acc2)}
+footer{color:var(--mut);font-size:.85rem;border-top:1px solid var(--line);padding-top:14px}
+.scroll{overflow-x:auto}
+</style>
+</head>
+<body>
+<div class="wrap">
+<h1>Viterbi 卷積碼解碼 <span style="color:var(--acc2)">Viterbi Decoder</span></h1>
+<p class="sub">Rate-1/2 卷積碼 + 軟判決 Viterbi 解碼：在 trellis 上以分支度量遞迴累積路徑度量，
+每個狀態只保留一條倖存路徑，最後回溯得到最大似然序列。注入噪聲，看錯誤如何以「錯誤事件」
+（倖存路徑短暫分岔再合併）的形式成串出現。</p>
+
+<div class="grid">
+<section class="card" aria-label="控制">
+<h2 style="margin-top:0">碼與通道參數</h2>
+<label for="preset">卷積碼（生成多項式，八進位）</label>
+<select id="preset">
+<option value="k3" selected>K=3，(7,5)，4 狀態，d_free=5</option>
+<option value="k4">K=4，(15,13)，8 狀態</option>
+<option value="k5">K=5，(35,23)，16 狀態</option>
+<option value="k7">K=7，(171,133)，64 狀態（NASA/Voyager 經典碼）</option>
+</select>
+<label for="mode">判決方式</label>
+<select id="mode">
+<option value="soft" selected>軟判決（LLR，相關度量）</option>
+<option value="hard">硬判決（Hamming 距離）</option>
+</select>
+<label for="ebn0">Eb/N0 <span class="val" id="ebn0Val"></span> dB</label>
+<input type="range" id="ebn0" min="-2" max="10" step="0.25" value="3">
+<label for="nbits">訊息長度（bits） <span class="val" id="nbitsVal"></span></label>
+<input type="range" id="nbits" min="8" max="64" step="4" value="24">
+<label for="trunc">截斷深度（0 = 終止尾碼 + 全回溯） <span class="val" id="truncVal"></span></label>
+<input type="range" id="trunc" min="0" max="40" step="1" value="0">
+<label for="msg">自訂訊息（留空 = 隨機；只用 0/1）</label>
+<input type="text" id="msg" placeholder="例如 101100111000">
+<label for="seed">隨機種子</label>
+<input type="number" id="seed" value="11">
+<button id="runBtn" type="button">編碼 → 加噪 → Viterbi 解碼</button>
+<button id="berBtn" class="ghost" type="button">BER 掃描（軟 vs 硬）</button>
+<p class="note">截斷深度 &gt; 0 時不加尾碼，改以固定延遲回溯串流輸出；
+深度太小（&lt; 約 5(K−1)）會因倖存路徑尚未合併而增加錯誤——可親手驗證取捨。</p>
+</section>
+
+<div>
+<section class="card">
+<h2 style="margin-top:0">Trellis 與倖存路徑</h2>
+<canvas id="trellis" width="860" height="380"></canvas>
+<p class="note" id="trellisNote">綠色粗線 = 回溯出的最大似然路徑；灰線 = 各狀態倖存路徑的分支。
+狀態數多（K=7）或訊息長時圖會變密，屬示意繪製。</p>
+<div class="kpis">
+<div class="kpi"><div class="t">自由距離 d_free</div><div class="big" id="dfreeVal">—</div></div>
+<div class="kpi"><div class="t">本次位元錯誤</div><div class="big" id="errVal">—</div></div>
+<div class="kpi"><div class="t">錯誤事件數</div><div class="big" id="eventVal">—</div></div>
+<div class="kpi"><div class="t">最終路徑度量</div><div class="big" id="metricVal">—</div></div>
+</div>
+</section>
+
+<section class="card">
+<h2 style="margin-top:0">本次傳輸細節</h2>
+<div id="detailOut" class="note">按「編碼 → 加噪 → Viterbi 解碼」。</div>
+</section>
+
+<section class="card">
+<h2 style="margin-top:0">路徑度量（每步正規化後）</h2>
+<div class="scroll"><table id="metricTable"></table></div>
+<p class="note">每步把所有狀態度量減去最小值（正規化）避免數值溢位，不影響倖存者選擇。
+軟判決度量越小越好（負相關）；硬判決是累積 Hamming 距離。</p>
+</section>
+
+<section class="card">
+<h2 style="margin-top:0">BER 對 Eb/N0</h2>
+<canvas id="berchart" width="720" height="330"></canvas>
+<p class="note" id="berNote">每點模擬至少 20,000 資訊位元（或累積 200 個錯誤）。軟判決通常比硬判決好約 2 dB——這是「保留可靠度資訊」的價值。</p>
+</section>
+
+<section class="card">
+<h2 style="margin-top:0">原理</h2>
+<p><strong>編碼器：</strong>移位暫存器存前 K−1 個輸入位元（即狀態），兩個生成多項式各做 XOR 抽頭，
+每輸入 1 bit 輸出 2 bits（rate 1/2）。訊息尾端補 K−1 個 0（尾碼）把狀態驅回 0，解碼器便知道終點。</p>
+<p><strong>分支度量：</strong>軟判決用相關度量 −Σ(1−2c)·LLR（等價於歐氏距離最小化）；
+硬判決先把接收值切成 0/1，再數 Hamming 距離，丟掉「多可靠」的資訊。</p>
+<p><strong>遞迴與倖存者：</strong>每個狀態有兩條入邊，比較「前狀態度量 + 分支度量」取小者，
+記下前驅狀態與輸入位元。無論訊息多長，每步只保留 2<sup>K−1</sup> 條倖存路徑——
+這是動態規劃把指數搜尋壓成線性的關鍵。最後從最佳（或 0）狀態沿前驅回溯。</p>
+<p><strong>錯誤事件：</strong>解錯時倖存路徑通常與正確路徑分岔一段再合併，
+錯誤成串出現，串長與自由距離 d<sub>free</sub>（最輕的非零碼字重量）有關；
+K 越大 d<sub>free</sub> 越大、糾錯越強，但狀態數指數成長。</p>
+</section>
+</div>
+</div>
+
+<footer>
+<p><strong>免責聲明：</strong>本網站為非營利教育用途的教學工具。BER 曲線為有限樣本蒙地卡羅估計（示意），
+通道為理想 AWGN + BPSK 教學模型，未含同步、量化與實作損耗，不保證與任何實際系統一致。</p>
+</footer>
+</div>
+
+<script>
+"use strict";
+function createRng(seed){let a=(seed>>>0)||1;return function(){a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296;};}
+function gauss(rng){let u=0;while(u===0)u=rng();return Math.sqrt(-2*Math.log(u))*Math.cos(2*Math.PI*rng());}
+function popcount(v){let c=0;while(v){c+=v&1;v>>>=1;}return c;}
+
+/* generators in octal, standard rate-1/2 codes */
+const PRESETS={
+  k3:{K:3,gens:[0o7,0o5],label:"K=3 (7,5)"},
+  k4:{K:4,gens:[0o15,0o13],label:"K=4 (15,13)"},
+  k5:{K:5,gens:[0o35,0o23],label:"K=5 (35,23)"},
+  k7:{K:7,gens:[0o171,0o133],label:"K=7 (171,133)"}
+};
+function presetOf(key){
+  const p=PRESETS[key];if(!p)throw new Error("unknown preset "+key);
+  return{K:p.K,gens:p.gens.slice(),states:1<<(p.K-1),label:p.label};
+}
+/* state = previous K-1 input bits, MSB = most recent.
+   register word = (input << (K-1)) | state ; output bit = parity(gen & word) */
+function transition(preset,state,input){
+  const word=(input<<(preset.K-1))|state;
+  const out=preset.gens.map(function(g){return popcount(g&word)&1;});
+  const next=((input<<(preset.K-2))|(state>>1))&(preset.states-1);
+  return{next:next,out:out};
+}
+function encodeBits(bits,preset,terminate){
+  let state=0;const coded=[],states=[0];
+  const seq=bits.slice();
+  if(terminate)for(let i=0;i<preset.K-1;i++)seq.push(0);
+  seq.forEach(function(b){
+    const tr=transition(preset,state,b);
+    coded.push(tr.out);state=tr.next;states.push(state);
+  });
+  return{coded:coded,states:states,finalState:state,inputSeq:seq};
+}
+/* free distance: Dijkstra over states, cost = output weight,
+   start with a 1-branch out of state 0, target state 0 with nonzero path */
+function freeDistance(preset){
+  const S=preset.states,dist=new Array(S).fill(Infinity);
+  const first=transition(preset,0,1);
+  dist[first.next]=first.out[0]+first.out[1];
+  const done=new Array(S).fill(false);
+  for(let iter=0;iter<S;iter++){
+    let u=-1,best=Infinity;
+    for(let s=0;s<S;s++)if(!done[s]&&dist[s]<best){best=dist[s];u=s;}
+    if(u<0)break;done[u]=true;
+    for(let b=0;b<=1;b++){
+      const tr=transition(preset,u,b);
+      const w=dist[u]+tr.out[0]+tr.out[1];
+      if(w<dist[tr.next])dist[tr.next]=w;
+    }
+  }
+  return dist[0];
+}
+/* branch metric: obs pair = LLRs (soft, + => bit0) or hard bits */
+function branchMetric(out,obs,mode){
+  if(mode==="hard")return (out[0]!==obs[0]?1:0)+(out[1]!==obs[1]?1:0);
+  return -((1-2*out[0])*obs[0]+(1-2*out[1])*obs[1]);
+}
+/* Viterbi. opts: {mode, terminated, truncDepth}
+   terminated: traceback from state 0. truncDepth>0: streaming, emit with delay.
+   otherwise traceback from best final state. */
+function viterbiDecode(obs,preset,opts){
+  opts=opts||{};const mode=opts.mode||"soft";
+  const trunc=opts.truncDepth||0;
+  const S=preset.states,T=obs.length;
+  let metrics=new Array(S).fill(Infinity);metrics[0]=0;
+  const pred=[],predBit=[],metricsHistory=[metrics.slice()];
+  const emitted=[];
+  function traceback(fromState,steps,endTime){
+    /* returns input bits for times endTime-steps .. endTime-1 */
+    const bits=[];let s=fromState;
+    for(let t=endTime-1;t>=endTime-steps;t--){
+      bits.push(predBit[t][s]);s=pred[t][s];
+    }
+    return{bits:bits.reverse(),state:s};
+  }
+  function bestState(m){let bi=0;for(let s=1;s<S;s++)if(m[s]<m[bi])bi=s;return bi;}
+  for(let t=0;t<T;t++){
+    const nextM=new Array(S).fill(Infinity);
+    const pr=new Array(S).fill(-1),pb=new Array(S).fill(0);
+    for(let s=0;s<S;s++){
+      if(!isFinite(metrics[s]))continue;
+      for(let b=0;b<=1;b++){
+        const tr=transition(preset,s,b);
+        const cand=metrics[s]+branchMetric(tr.out,obs[t],mode);
+        if(cand<nextM[tr.next]){nextM[tr.next]=cand;pr[tr.next]=s;pb[tr.next]=b;}
+      }
+    }
+    const mn=Math.min.apply(null,nextM.filter(isFinite));
+    for(let s=0;s<S;s++)if(isFinite(nextM[s]))nextM[s]-=mn;
+    metrics=nextM;pred.push(pr);predBit.push(pb);metricsHistory.push(metrics.slice());
+    if(trunc>0&&t+1>=trunc){
+      const tb=traceback(bestState(metrics),trunc,t+1);
+      emitted.push(tb.bits[0]);
+    }
+  }
+  let bits,pathStates;
+  if(trunc>0){
+    const rest=T-emitted.length;
+    const tb=traceback(bestState(metrics),rest,T);
+    bits=emitted.concat(tb.bits);
+    pathStates=null;
+  }else{
+    const endState=opts.terminated?0:bestState(metrics);
+    const tb=traceback(endState,T,T);
+    bits=tb.bits;
+    pathStates=[endState];let s=endState;
+    for(let t=T-1;t>=0;t--){s=pred[t][s];pathStates.push(s);}
+    pathStates.reverse();
+  }
+  return{bits:bits,pathStates:pathStates,metricsHistory:metricsHistory,
+    pred:pred,predBit:predBit,finalMetrics:metrics.slice(),
+    finalMetric:Math.min.apply(null,metrics.filter(isFinite))};
+}
+/* channel: BPSK (bit0 -> +1), rate 1/2 => sigma^2 = 1/(Eb/N0 linear) */
+function transmit(coded,ebn0Db,rng){
+  const gamma=Math.pow(10,ebn0Db/10),sigma=Math.sqrt(1/gamma);
+  const llrs=[],hard=[],received=[];
+  coded.forEach(function(pair){
+    const lp=[],hp=[],yp=[];
+    pair.forEach(function(c){
+      const y=(c?-1:1)+sigma*gauss(rng);
+      yp.push(y);lp.push(2*y/(sigma*sigma));hp.push(y<0?1:0);
+    });
+    llrs.push(lp);hard.push(hp);received.push(yp);
+  });
+  return{llrs:llrs,hard:hard,received:received,sigma:sigma};
+}
+function errorEvents(tx,rx){
+  let events=0,inErr=false,errors=0,maxBurst=0,cur=0;
+  for(let i=0;i<tx.length;i++){
+    if(tx[i]!==rx[i]){errors++;cur++;maxBurst=Math.max(maxBurst,cur);
+      if(!inErr){events++;inErr=true;}}
+    else{inErr=false;cur=0;}
+  }
+  return{errors:errors,events:events,maxBurst:maxBurst};
+}
+function runOnce(opts){
+  const preset=presetOf(opts.presetKey);
+  const rng=opts.rng||createRng(opts.seed||1);
+  const trunc=opts.truncDepth||0;
+  const terminated=trunc===0;
+  const enc=encodeBits(opts.bits,preset,terminated);
+  const ch=transmit(enc.coded,opts.ebn0Db,rng);
+  const obs=opts.mode==="hard"?ch.hard:ch.llrs;
+  const dec=viterbiDecode(obs,preset,{mode:opts.mode,terminated:terminated,truncDepth:trunc});
+  const decoded=dec.bits.slice(0,opts.bits.length);
+  const ev=errorEvents(opts.bits,decoded);
+  return{preset:preset,bits:opts.bits.slice(),coded:enc.coded,encStates:enc.states,
+    received:ch.received,llrs:ch.llrs,hard:ch.hard,sigma:ch.sigma,
+    decodedAll:dec.bits,decoded:decoded,pathStates:dec.pathStates,
+    metricsHistory:dec.metricsHistory,pred:dec.pred,predBit:dec.predBit,
+    finalMetric:dec.finalMetric,terminated:terminated,
+    errors:ev.errors,events:ev.events,maxBurst:ev.maxBurst};
+}
+function simulateBer(opts){
+  const preset=presetOf(opts.presetKey);
+  const rng=createRng(opts.seed||1);
+  const block=opts.blockBits||200;
+  let total=0,errors=0;
+  while(total<(opts.minBits||20000)&&errors<(opts.maxErrors||200)){
+    const bits=[];for(let i=0;i<block;i++)bits.push(rng()<0.5?0:1);
+    const r=runOnce({presetKey:opts.presetKey,bits:bits,ebn0Db:opts.ebn0Db,
+      mode:opts.mode,truncDepth:opts.truncDepth||0,rng:rng});
+    total+=block;errors+=r.errors;
+  }
+  return{ebn0Db:opts.ebn0Db,mode:opts.mode,bits:total,errors:errors,ber:errors/total};
+}
+
+/* ---- UI ---- */
+const state={result:null,sweep:null,params:null};
+function $(id){return document.getElementById(id);}
+function ctx2d(id){try{const c=$(id);return c&&c.getContext?c.getContext("2d"):null;}catch(e){return null;}}
+function readParams(){
+  return{presetKey:$("preset").value,mode:$("mode").value,
+    ebn0Db:parseFloat($("ebn0").value),nbits:parseInt($("nbits").value,10),
+    truncDepth:parseInt($("trunc").value,10),seed:parseInt($("seed").value,10)||0,
+    msg:$("msg").value.replace(/[^01]/g,"")};
+}
+function syncLabels(p){
+  $("ebn0Val").textContent=p.ebn0Db.toFixed(2);
+  $("nbitsVal").textContent=p.nbits;
+  $("truncVal").textContent=p.truncDepth===0?"0（尾碼）":p.truncDepth;
+}
+function doRun(){
+  const p=readParams();syncLabels(p);state.params=p;
+  const rng=createRng(p.seed);
+  let bits;
+  if(p.msg.length>=4)bits=p.msg.split("").map(Number);
+  else{bits=[];for(let i=0;i<p.nbits;i++)bits.push(rng()<0.5?0:1);}
+  const r=runOnce({presetKey:p.presetKey,bits:bits,ebn0Db:p.ebn0Db,mode:p.mode,
+    truncDepth:p.truncDepth,rng:rng});
+  state.result=r;render();drawTrellis();
+  return r;
+}
+function bitsHtml(bits,ref,tailFrom){
+  return bits.map(function(b,i){
+    if(ref&&b!==ref[i])return "<span class=\"err\">"+b+"</span>";
+    if(tailFrom!==undefined&&i>=tailFrom)return "<span class=\"tail\">"+b+"</span>";
+    return String(b);
+  }).join("");
+}
+function render(){
+  const r=state.result,p=state.params;
+  $("dfreeVal").textContent=freeDistance(r.preset);
+  $("errVal").textContent=r.errors+" / "+r.bits.length;
+  $("eventVal").textContent=r.events+(r.maxBurst?"（最長串 "+r.maxBurst+"）":"");
+  $("metricVal").textContent=r.finalMetric.toFixed(2);
+  const codedStr=r.coded.map(function(pr){return pr.join("");}).join(" ");
+  const hardStr=r.hard.map(function(pr){return pr.join("");}).join(" ");
+  const codedErr=r.coded.map(function(pr,i){
+    return pr.map(function(c,j){return r.hard[i][j]!==c?"<span class=\"err\">"+r.hard[i][j]+"</span>":String(r.hard[i][j]);}).join("");
+  }).join(" ");
+  $("detailOut").innerHTML=
+    "<p>原始訊息（"+r.bits.length+" bits）：</p><div class=\"bits\">"+r.bits.join("")+"</div>"+
+    "<p>編碼輸出（每組 2 bits"+(r.terminated?"，含尾碼":"，無尾碼")+"）：</p><div class=\"bits\">"+codedStr+"</div>"+
+    "<p>硬判決接收（<span style=\"color:var(--bad)\">紅＝通道翻轉</span>）：</p><div class=\"bits\">"+codedErr+"</div>"+
+    "<p>Viterbi 解碼（"+(p.mode==="soft"?"軟判決":"硬判決")+
+      (p.truncDepth?"，截斷深度 "+p.truncDepth:"，尾碼全回溯")+
+      "；<span style=\"color:var(--bad)\">紅＝解錯</span>）：</p><div class=\"bits\">"+
+      bitsHtml(r.decoded,r.bits)+"</div>"+
+    "<p>"+(r.errors===0?"<strong style=\"color:var(--acc2)\">完全正確</strong>——通道翻轉被 trellis 的全域最佳路徑吸收了。"
+      :"<strong style=\"color:var(--bad)\">解錯 "+r.errors+" bits</strong>，分成 "+r.events+
+       " 個錯誤事件（最長連串 "+r.maxBurst+"）。降低 Eb/N0 會看到錯誤事件變長變密；提高 K（更大 d_free）或改軟判決可改善。")+"</p>";
+  /* metric table: states as rows, time as columns (cap columns) */
+  const S=r.preset.states,T=r.metricsHistory.length-1;
+  const showT=Math.min(T,28);
+  let html="<thead><tr><th>狀態＼t</th>";
+  for(let t=0;t<=showT;t++)html+="<th>"+t+"</th>";
+  html+="</tr></thead><tbody>";
+  for(let s=0;s<S;s++){
+    html+="<tr><td>"+s.toString(2).padStart(Math.max(1,r.preset.K-1),"0")+"</td>";
+    for(let t=0;t<=showT;t++){
+      const v=r.metricsHistory[t][s];
+      html+="<td>"+(isFinite(v)?v.toFixed(1):"∞")+"</td>";
+    }
+    html+="</tr>";
+  }
+  html+="</tbody>";
+  $("metricTable").innerHTML=html+(T>showT?"<caption class=\"note\">僅顯示前 "+showT+" 步（共 "+T+" 步）</caption>":"");
+}
+function drawTrellis(){
+  const c=ctx2d("trellis");if(!c||!state.result)return;
+  const r=state.result,S=r.preset.states,T=r.coded.length;
+  const W=860,H=380,padL=44,padR=16,padT=18,padB=30;
+  c.clearRect(0,0,W,H);
+  const X=function(t){return padL+t/Math.max(1,T)*(W-padL-padR);};
+  const Y=function(s){return S===1?H/2:padT+s/(S-1)*(H-padT-padB);};
+  /* survivor branches */
+  c.strokeStyle="rgba(157,184,168,0.35)";c.lineWidth=1;
+  for(let t=0;t<T;t++)for(let s=0;s<S;s++){
+    const pr=r.pred[t][s];if(pr<0)continue;
+    c.beginPath();c.moveTo(X(t),Y(pr));c.lineTo(X(t+1),Y(s));c.stroke();
+  }
+  /* best path */
+  if(r.pathStates){
+    c.strokeStyle="#4ade80";c.lineWidth=3;c.beginPath();
+    r.pathStates.forEach(function(s,t){t?c.lineTo(X(t),Y(s)):c.moveTo(X(t),Y(s));});
+    c.stroke();
+    c.fillStyle="#ffb454";
+    r.pathStates.forEach(function(s,t){c.beginPath();c.arc(X(t),Y(s),3,0,6.2832);c.fill();});
+  }
+  c.fillStyle="#9db8a8";c.font="12px system-ui";
+  for(let s=0;s<S;s+=Math.max(1,Math.floor(S/8)))
+    c.fillText(s.toString(2).padStart(Math.max(1,r.preset.K-1),"0"),6,Y(s)+4);
+  c.fillText("t=0",padL,H-10);c.fillText("t="+T,W-52,H-10);
+  $("trellisNote").textContent=r.pathStates?
+    "綠色粗線 = 回溯出的最大似然路徑（"+S+" 狀態 × "+T+" 步）；灰線 = 每狀態倖存分支。"+
+    "錯誤事件發生時，綠線會離開正確狀態軌跡一段再合併。":
+    "截斷深度模式以串流方式輸出，不畫單一全域回溯路徑（示意）；灰線為各狀態倖存分支。";
+}
+function doBerSweep(){
+  const p=readParams();syncLabels(p);state.params=p;
+  const points=[0,1,2,3,4,5,6];
+  state.sweep={
+    soft:points.map(function(db,i){return simulateBer({presetKey:p.presetKey,ebn0Db:db,mode:"soft",seed:p.seed+500*i,minBits:20000,maxErrors:200});}),
+    hard:points.map(function(db,i){return simulateBer({presetKey:p.presetKey,ebn0Db:db,mode:"hard",seed:p.seed+500*i,minBits:20000,maxErrors:200});})
+  };
+  drawBer();
+  $("berNote").textContent=presetOf(p.presetKey).label+"："+
+    state.sweep.soft.map(function(s,i){
+      return s.ebn0Db+"dB 軟 "+s.ber.toExponential(1)+"／硬 "+state.sweep.hard[i].ber.toExponential(1);
+    }).join("；")+"。有限樣本估計（示意），BER=0 表示該樣本數內未觀察到錯誤。";
+  return state.sweep;
+}
+function drawBer(){
+  const c=ctx2d("berchart");if(!c)return;
+  const W=720,H=330,pad=56;c.clearRect(0,0,W,H);
+  c.fillStyle="#9db8a8";c.font="13px system-ui";
+  if(!state.sweep){c.fillText("按「BER 掃描」後在此繪製（log 尺度）。",pad,H/2);return;}
+  const X=function(db){return pad+db/6*(W-pad-16);};
+  const Y=function(ber){const l=Math.log10(Math.max(ber,1e-6));return 24+(-l)/6*(H-70);};
+  c.strokeStyle="#2c4438";
+  for(let e=0;e>=-6;e--){c.beginPath();c.moveTo(pad,Y(Math.pow(10,e)));c.lineTo(W-16,Y(Math.pow(10,e)));c.stroke();
+    c.fillStyle="#9db8a8";c.fillText("1e"+e,10,Y(Math.pow(10,e))+4);}
+  function curve(arr,color){c.strokeStyle=color;c.lineWidth=2.5;c.beginPath();
+    arr.forEach(function(pt,i){const xx=X(pt.ebn0Db),yy=Y(pt.ber);i?c.lineTo(xx,yy):c.moveTo(xx,yy);});c.stroke();
+    c.fillStyle=color;arr.forEach(function(pt){c.beginPath();c.arc(X(pt.ebn0Db),Y(pt.ber),3.5,0,6.2832);c.fill();});}
+  curve(state.sweep.soft,"#4ade80");curve(state.sweep.hard,"#ffb454");
+  c.fillStyle="#4ade80";c.fillText("軟判決",pad+8,20);
+  c.fillStyle="#ffb454";c.fillText("硬判決",pad+70,20);
+  c.fillStyle="#9db8a8";c.fillText("Eb/N0 (dB) →",W/2-40,H-12);
+}
+function init(){
+  ["preset","mode","ebn0","nbits","trunc","seed","msg"].forEach(function(id){
+    $(id).addEventListener("input",function(){syncLabels(readParams());});
+    $(id).addEventListener("change",doRun);
+  });
+  $("runBtn").addEventListener("click",function(){
+    doRun();if(!$("msg").value)$("seed").value=(parseInt($("seed").value,10)||0)+1;});
+  $("berBtn").addEventListener("click",doBerSweep);
+  doRun();drawBer();
+}
+window.__app={createRng:createRng,PRESETS:PRESETS,presetOf:presetOf,transition:transition,
+  encodeBits:encodeBits,freeDistance:freeDistance,branchMetric:branchMetric,
+  viterbiDecode:viterbiDecode,transmit:transmit,errorEvents:errorEvents,
+  runOnce:runOnce,simulateBer:simulateBer,state:state,doRun:doRun,doBerSweep:doBerSweep};
+init(); /* script is after the DOM it wires up */
+</script>
+</body>
+</html>
